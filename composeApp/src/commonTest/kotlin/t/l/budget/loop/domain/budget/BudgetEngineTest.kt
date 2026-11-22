@@ -53,6 +53,22 @@ class BudgetEngineTest {
     }
 
     @Test
+    fun calculatesInfusableCarryOnlyAboveDailyBudget() {
+        // Daily 18, carry 20, spent 19 -> remaining 19 -> only 1 infusable
+        assertEquals(100L, engine.calculateInfusableCarry(1800L, 2000L, 1900L))
+        // Daily 18, carry 20, spent 5 -> remaining 33 -> 15 infusable
+        assertEquals(1500L, engine.calculateInfusableCarry(1800L, 2000L, 3300L))
+        // Daily 18, carry 20, spent 0 -> remaining 38 -> full 20 infusable
+        assertEquals(2000L, engine.calculateInfusableCarry(1800L, 2000L, 3800L))
+        // Daily 18, carry 20, spent 20 -> remaining 18 -> 0 infusable
+        assertEquals(0L, engine.calculateInfusableCarry(1800L, 2000L, 1800L))
+        // Daily 18, carry 20, spent 25 -> remaining 13 -> 0 infusable
+        assertEquals(0L, engine.calculateInfusableCarry(1800L, 2000L, 1300L))
+        // Negative carry -> 0 infusable
+        assertEquals(0L, engine.calculateInfusableCarry(1800L, -500L, 1300L))
+    }
+
+    @Test
     fun detectsLastDayOfMonth() {
         assertTrue(engine.isLastDayOfMonth(LocalDate(2025, 1, 31)))
         assertTrue(engine.isLastDayOfMonth(LocalDate(2024, 2, 29)))

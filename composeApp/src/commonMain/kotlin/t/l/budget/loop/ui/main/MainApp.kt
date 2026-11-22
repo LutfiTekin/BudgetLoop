@@ -75,6 +75,7 @@ import t.l.budget.loop.data.db.SettingsDao
 import t.l.budget.loop.data.db.SettingsEntity
 import t.l.budget.loop.data.db.TransactionDao
 import t.l.budget.loop.data.db.TransactionEntity
+import t.l.budget.loop.domain.budget.BudgetEngine
 import t.l.budget.loop.domain.budget.BudgetService
 import t.l.budget.loop.domain.budget.InfuseResult
 import t.l.budget.loop.domain.budget.LoopMonthStats
@@ -137,13 +138,15 @@ fun MainApp(
         screen = MainScreen.TANK
     }
 
+    val budgetEngine = remember { BudgetEngine() }
     val transactionService = remember(transactionDao) { TransactionService(transactionDao) }
-    val budgetService = remember(settingsDao, transactionDao, dailyBudgetStateDao, savingsEntryDao, savingsGoalDao) {
+    val budgetService = remember(settingsDao, transactionDao, dailyBudgetStateDao, savingsEntryDao, savingsGoalDao, budgetEngine) {
         BudgetService(
             settingsDao = settingsDao,
             transactionDao = transactionDao,
             dailyBudgetStateDao = dailyBudgetStateDao,
             savingsEntryDao = savingsEntryDao,
+            engine = budgetEngine,
             savingsGoalDao = savingsGoalDao,
         )
     }
@@ -216,10 +219,14 @@ fun MainApp(
         )
     }
 
-    val dailyAllowanceMinor = dailyBudgetMinor + carryMinor
     val dailyBudget = Money.of(dailyBudgetMinor, currency)
     val remaining = Money.of(remainingMinor, currency)
-    val carryAmount = Money.of(carryMinor, currency)
+    val infusableCarryMinor = budgetEngine.calculateInfusableCarry(
+        dailyBudgetMinor = dailyBudgetMinor,
+        carryMinor = carryMinor,
+        remainingMinor = remainingMinor,
+    )
+    val infusableAmount = Money.of(infusableCarryMinor, currency)
     val activeGoalName = goals.firstOrNull { !it.archived && it.allocatedMinor < it.targetMinor }?.name
         ?: goals.firstOrNull { !it.archived }?.name
 
@@ -235,7 +242,7 @@ fun MainApp(
             MainScreen.TANK -> TankScreen(
                 dailyBudget = dailyBudget,
                 remaining = remaining,
-                carryAmount = carryAmount,
+                infusableAmount = infusableAmount,
                 activeGoalName = activeGoalName,
                 monthStats = monthStats,
                 transactions = transactions,
@@ -423,7 +430,7 @@ private fun FabMenu(
 private fun TankScreen(
     dailyBudget: Money,
     remaining: Money,
-    carryAmount: Money,
+    infusableAmount: Money,
     activeGoalName: String?,
     monthStats: LoopMonthStats?,
     transactions: List<TransactionEntity>,
@@ -437,19 +444,19 @@ private fun TankScreen(
     val haptics = rememberHapticFeedbackManager()
     val onInfuseState by rememberUpdatedState(onInfuseCarryOver)
     val onBankingStateChangeState by rememberUpdatedState(onBankingStateChange)
-    val latestCarryAmount by rememberUpdatedState(carryAmount)
+    val latestInfusableAmount by rememberUpdatedState(infusableAmount)
     val latestRemaining by rememberUpdatedState(remaining)
     val bankScope = rememberCoroutineScope()
     val bankProgress = remember { Animatable(0f) }
     var bankingState by remember { mutableStateOf(BankingState.IDLE) }
     var infuseResult by remember { mutableStateOf<InfuseResult?>(null) }
-    var lockedCarryAmount by remember { mutableStateOf<Money?>(null) }
+    var lockedInfusableAmount by remember { mutableStateOf<Money?>(null) }
     var lockedRemaining by remember { mutableStateOf<Money?>(null) }
     var showSuccessDialog by remember { mutableStateOf(false) }
 
-    val activeCarryAmount by remember {
+    val activeInfusableAmount by remember {
         derivedStateOf {
-            if (bankingState == BankingState.IDLE) latestCarryAmount else lockedCarryAmount ?: latestCarryAmount
+            if (bankingState == BankingState.IDLE) latestInfusableAmount else lockedInfusableAmount ?: latestInfusableAmount
         }
     }
     val activeRemaining by remember {
@@ -458,13 +465,13 @@ private fun TankScreen(
         }
     }
     val canBank by remember {
-        derivedStateOf { activeCarryAmount.minor > 0L && activeRemaining.minor >= dailyBudget.minor }
+        derivedStateOf { activeInfusableAmount.minor > 0L }
     }
     val requiredDurationMs by remember {
         derivedStateOf {
-            val fractionDigits = CurrencyMeta.fractionDigits(activeCarryAmount.currency)
+            val fractionDigits = CurrencyMeta.fractionDigits(activeInfusableAmount.currency)
             val factor = pow10(fractionDigits).toDouble()
-            val amountMajor = activeCarryAmount.minor.toDouble() / factor
+            val amountMajor = activeInfusableAmount.minor.toDouble() / factor
             val extraSeconds = max(0.0, (amountMajor - 5.0) / 5.0)
             val durationMs = (5000.0 + extraSeconds * 1000.0).roundToLong()
             min(durationMs, 20_000L)
@@ -473,13 +480,13 @@ private fun TankScreen(
     val focusProgress by remember { derivedStateOf { bankProgress.value.coerceIn(0f, 1f) } }
     val isBankingActive by remember { derivedStateOf { focusProgress > 0f || bankingState != BankingState.IDLE } }
     val previewCarryMinorExact by remember {
-        derivedStateOf { activeCarryAmount.minor.toDouble() * focusProgress }
+        derivedStateOf { activeInfusableAmount.minor.toDouble() * focusProgress }
     }
     val previewCarryMinor by remember { derivedStateOf { previewCarryMinorExact.roundToLong() } }
     val contentAlpha by remember { derivedStateOf { (1f - focusProgress).coerceIn(0f, 1f) } }
     val displayAmountMinorExact by remember {
         derivedStateOf {
-            if (bankingState == BankingState.FILLING) previewCarryMinorExact else activeCarryAmount.minor.toDouble()
+            if (bankingState == BankingState.FILLING) previewCarryMinorExact else activeInfusableAmount.minor.toDouble()
         }
     }
     val displayAmountMinor by remember { derivedStateOf { displayAmountMinorExact.roundToLong() } }
@@ -488,7 +495,7 @@ private fun TankScreen(
             val baseRemainingMinor = activeRemaining.minor
             val deltaMinor = when (bankingState) {
                 BankingState.FILLING -> previewCarryMinor
-                BankingState.SUCCESS_DRAINING -> activeCarryAmount.minor
+                BankingState.SUCCESS_DRAINING -> activeInfusableAmount.minor
                 BankingState.IDLE -> if (focusProgress > 0f) previewCarryMinor else 0L
             }
             baseRemainingMinor - deltaMinor
@@ -515,14 +522,14 @@ private fun TankScreen(
         if (!canBank && bankingState == BankingState.IDLE) {
             bankingState = BankingState.IDLE
             bankProgress.snapTo(0f)
-            lockedCarryAmount = null
+            lockedInfusableAmount = null
             lockedRemaining = null
         }
     }
 
     LaunchedEffect(bankingState) {
         if (bankingState == BankingState.IDLE) {
-            lockedCarryAmount = null
+            lockedInfusableAmount = null
             lockedRemaining = null
         }
     }
@@ -552,7 +559,7 @@ private fun TankScreen(
                     awaitEachGesture {
                         val down = awaitFirstDown()
                         if (!canBank || bankingState != BankingState.IDLE) return@awaitEachGesture
-                        lockedCarryAmount = latestCarryAmount
+                        lockedInfusableAmount = latestInfusableAmount
                         lockedRemaining = latestRemaining
                         bankingState = BankingState.FILLING
                         val fillJob = bankScope.launch {
@@ -657,7 +664,7 @@ private fun TankScreen(
                 if (canBank) {
                     val targetSuffix = activeGoalName?.let { " -> $it" } ?: " to Vault"
                     Text(
-                        text = "Residuum ${activeCarryAmount.format()} · Hold tank to infuse$targetSuffix",
+                        text = "Residuum ${activeInfusableAmount.format()} · Hold tank to infuse$targetSuffix",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onPrimary,
                     )
@@ -705,8 +712,8 @@ private fun TankScreen(
                 )
                 BankingAmountDial(
                     amountMinor = displayAmountMinor,
-                    maxMinor = activeCarryAmount.minor,
-                    currency = activeCarryAmount.currency,
+                    maxMinor = activeInfusableAmount.minor,
+                    currency = activeInfusableAmount.currency,
                     textStyle = MaterialTheme.typography.headlineLarge,
                     color = MaterialTheme.colorScheme.onSurface,
                 )

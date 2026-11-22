@@ -54,11 +54,11 @@ class BudgetService(
         val settings = settingsDao.get() ?: error("Settings must be initialized before budgeting.")
         val resetDay = settings.cycleResetDay
         val cycle = engine.currentCycle(date, resetDay)
-        val carryOverDates = savingsEntryDao.list()
+        val carryOverByDate = savingsEntryDao.list()
             .asSequence()
             .filter { it.source == SavingsSource.CARRY_OVER }
-            .map { it.date }
-            .toSet()
+            .groupBy { it.date }
+            .mapValues { (_, entries) -> entries.sumOf { it.amountMinor } }
         val effectiveStart = resolveCycleCalculationStart(
             cycleStart = cycle.start,
             date = date,
@@ -70,8 +70,8 @@ class BudgetService(
         var latestState: DailyBudgetStateEntity? = null
 
         while (currentDate <= date) {
-            val carryBlocked = currentDate in carryOverDates
-            val effectiveCarryMinor = if (carryBlocked) 0L else carryMinor
+            val bankedOnDate = carryOverByDate[currentDate] ?: 0L
+            val effectiveCarryMinor = carryMinor - bankedOnDate
             val spentTodayMinor = spentForDate(currentDate, timeZone)
             val remainingMinor = engine.calculateDailyRemaining(
                 dailyBudgetMinor = settings.dailyBudgetMinor,
@@ -166,10 +166,14 @@ class BudgetService(
     ): InfuseResult {
         val settings = settingsDao.get() ?: error("Settings must be initialized before banking.")
         val state = ensureDailyState(date, timeZone)
-        val carryMinor = state.carryMinor
-        check(carryMinor > 0L) { "No carry-over available to bank." }
+        val infusableMinor = engine.calculateInfusableCarry(
+            dailyBudgetMinor = settings.dailyBudgetMinor,
+            carryMinor = state.carryMinor,
+            remainingMinor = state.remainingMinor,
+        )
+        check(infusableMinor > 0L) { "No carry-over available to infuse above daily budget." }
 
-        val targetGoalId = goalService?.allocateSurplus(carryMinor, preferredGoalId = preferredGoalId)
+        val targetGoalId = goalService?.allocateSurplus(infusableMinor, preferredGoalId = preferredGoalId)
         val creditedGoalName = if (targetGoalId != null) {
             savingsGoalDao?.getById(targetGoalId)?.name
         } else {
@@ -178,7 +182,7 @@ class BudgetService(
 
         savingsEntryDao.insert(
             SavingsEntryEntity(
-                amountMinor = carryMinor,
+                amountMinor = infusableMinor,
                 date = date,
                 source = SavingsSource.CARRY_OVER,
                 note = creditedGoalName,
@@ -187,20 +191,21 @@ class BudgetService(
         )
 
         val spentTodayMinor = spentForDate(date, timeZone)
+        val updatedCarryMinor = state.carryMinor - infusableMinor
         val remainingMinor = engine.calculateDailyRemaining(
             dailyBudgetMinor = settings.dailyBudgetMinor,
-            carryMinor = 0L,
+            carryMinor = updatedCarryMinor,
             spentTodayMinor = spentTodayMinor,
         )
         dailyBudgetStateDao.upsert(
             state.copy(
-                carryMinor = 0L,
+                carryMinor = updatedCarryMinor,
                 remainingMinor = remainingMinor,
             ),
         )
 
         return InfuseResult(
-            amount = Money.of(carryMinor, settings.defaultCurrency),
+            amount = Money.of(infusableMinor, settings.defaultCurrency),
             creditedGoalName = creditedGoalName,
         )
     }

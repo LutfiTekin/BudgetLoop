@@ -21,6 +21,20 @@ class BudgetEngine {
         return dailyBudgetMinor + carryMinor - spentTodayMinor
     }
 
+    /**
+     * Returns how much positive carry-over can be infused today without dropping
+     * today's remaining balance below [dailyBudgetMinor].
+     */
+    fun calculateInfusableCarry(
+        dailyBudgetMinor: Long,
+        carryMinor: Long,
+        remainingMinor: Long,
+    ): Long {
+        if (carryMinor <= 0L) return 0L
+        val excessAboveDailyBudget = (remainingMinor - dailyBudgetMinor).coerceAtLeast(0L)
+        return minOf(carryMinor, excessAboveDailyBudget)
+    }
+
     fun monthEndSaved(carryMinor: Long): Long {
         return carryMinor
     }

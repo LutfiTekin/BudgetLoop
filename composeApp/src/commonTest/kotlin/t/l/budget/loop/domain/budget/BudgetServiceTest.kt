@@ -2,6 +2,7 @@ package t.l.budget.loop.domain.budget
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlinx.coroutines.test.runTest
@@ -333,6 +334,63 @@ class BudgetServiceTest {
         assertNotNull(missed)
         assertEquals(LocalDate(2026, 12, 13), missed.date)
         assertEquals(800L, missed.savedMinor)
+    }
+
+    @Test
+    fun infuseCarryOverCapsAtDailyBudgetAndPreservesPartialCarryAcrossReloads() = runTest {
+        val settingsDao = FakeSettingsDao(
+            SettingsEntity(
+                defaultCurrency = "EUR",
+                timezone = "UTC",
+                dailyBudgetMinor = 1800L,
+                reportTimeMinutes = 1200,
+                loopStartDate = LocalDate(2026, 11, 14),
+                cycleResetDay = 14,
+            ),
+        )
+        // Nov 14: spent 800 -> +1000 carry; Nov 15: spent 800 -> +2000 carry into Nov 16
+        var nov16Spend = 1900L
+        val transactionDao = FakeTransactionDao { start, _ ->
+            when (start.toLocalDateTime(TimeZone.UTC).date) {
+                LocalDate(2026, 11, 14) -> 800L
+                LocalDate(2026, 11, 15) -> 800L
+                LocalDate(2026, 11, 16) -> nov16Spend
+                else -> 0L
+            }
+        }
+        val dailyDao = FakeDailyBudgetStateDao()
+        val savingsDao = FakeSavingsEntryDao()
+        val service = BudgetService(settingsDao, transactionDao, dailyDao, savingsDao, BudgetEngine())
+
+        val before = service.ensureDailyState(LocalDate(2026, 11, 16), TimeZone.UTC)
+        assertEquals(2000L, before.carryMinor)
+        assertEquals(1900L, before.remainingMinor)
+
+        // Infusing with 19 EUR remaining and 18 EUR daily budget infuses only 1 EUR
+        val firstInfuse = service.infuseCarryOver(LocalDate(2026, 11, 16), TimeZone.UTC)
+        assertEquals(100L, firstInfuse.amount.minor)
+
+        val afterReload = service.ensureDailyState(LocalDate(2026, 11, 16), TimeZone.UTC)
+        assertEquals(1800L, afterReload.remainingMinor)
+        assertEquals(1900L, afterReload.carryMinor)
+
+        // Cannot infuse again once remaining equals daily budget
+        assertFailsWith<IllegalStateException> {
+            service.infuseCarryOver(LocalDate(2026, 11, 16), TimeZone.UTC)
+        }
+
+        // If the 19 EUR expense is removed, remaining becomes 37 EUR and the remaining 19 EUR carry can be infused
+        nov16Spend = 0L
+        val afterRefund = service.ensureDailyState(LocalDate(2026, 11, 16), TimeZone.UTC)
+        assertEquals(3700L, afterRefund.remainingMinor)
+
+        val secondInfuse = service.infuseCarryOver(LocalDate(2026, 11, 16), TimeZone.UTC)
+        assertEquals(1900L, secondInfuse.amount.minor)
+
+        val finalState = service.ensureDailyState(LocalDate(2026, 11, 16), TimeZone.UTC)
+        assertEquals(1800L, finalState.remainingMinor)
+        assertEquals(0L, finalState.carryMinor)
+        assertEquals(2000L, savingsDao.sumTotal())
     }
 }
 
