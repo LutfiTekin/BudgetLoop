@@ -1,0 +1,169 @@
+name: F-Droid Release
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: fdroid-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check-version:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.merged == true)
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      version_code: ${{ steps.check.outputs.version_code }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.merge_commit_sha || 'master' }}
+          fetch-depth: 0
+
+      - name: Check APP version bump
+        id: check
+        run: |
+          read_prop() {
+            local ref="$1"
+            git show "${ref}:version.properties" 2>/dev/null \
+              | grep -E "^APP=" \
+              | head -n1 \
+              | cut -d'=' -f2 \
+              | tr -d '\r[:space:]' || true
+          }
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            CUR_VER=$(read_prop HEAD)
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "version_code=${CUR_VER}" >> "$GITHUB_OUTPUT"
+            echo "Manual dispatch: building BudgetLoop (${CUR_VER})"
+            exit 0
+          fi
+
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          MERGE_SHA="${{ github.event.pull_request.merge_commit_sha }}"
+
+          git fetch --no-tags origin "$BASE_SHA" "$HEAD_SHA" 2>/dev/null || true
+          if git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null && git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+            COMPARE_OLD=$(git merge-base "$BASE_SHA" "$HEAD_SHA" 2>/dev/null || echo "$BASE_SHA")
+            COMPARE_NEW="$HEAD_SHA"
+          else
+            COMPARE_OLD="$BASE_SHA"
+            COMPARE_NEW="$MERGE_SHA"
+          fi
+
+          OLD_VER=$(read_prop "$COMPARE_OLD")
+          NEW_VER=$(read_prop "$COMPARE_NEW")
+          echo "APP version check: '$OLD_VER' -> '$NEW_VER'"
+
+          if [ -n "$NEW_VER" ] && [ "$OLD_VER" != "$NEW_VER" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "version_code=${NEW_VER}" >> "$GITHUB_OUTPUT"
+
+  build-and-publish:
+    needs: check-version
+    if: >-
+      needs.check-version.outputs.should_build == 'true' &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.merged == true))
+    runs-on: [self-hosted, linux, x64, raiden-budgetloop]
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.merge_commit_sha || 'master' }}
+
+      - name: Configure isolated Gradle & Android SDK paths
+        run: |
+          sdk_dir="$(dirname "$GITHUB_WORKSPACE")/.pr-checks-cache/android-sdk"
+          mkdir -p "${{ runner.workspace }}/.gradle-runner" "$sdk_dir"
+          echo "GRADLE_USER_HOME=${{ runner.workspace }}/.gradle-runner" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$sdk_dir" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk_dir" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: "16111833"
+          packages: "platform-tools platforms;android-37.0 build-tools;37.0.0"
+          log-accepted-android-sdk-licenses: false
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-disabled: true
+
+      - name: Decode and sanitize keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "Error: SIGNING_KEYSTORE_BASE64 secret is empty or not set."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 --decode > "${{ github.workspace }}/release.keystore"
+          keytool -importkeystore \
+            -srckeystore "${{ github.workspace }}/release.keystore" \
+            -destkeystore "${{ github.workspace }}/release_sanitized.keystore" \
+            -deststoretype pkcs12 \
+            -srcstorepass "$STORE_PASSWORD" \
+            -deststorepass "$STORE_PASSWORD" \
+            -noprompt
+          mv "${{ github.workspace }}/release_sanitized.keystore" "${{ github.workspace }}/release.keystore"
+
+      - name: Write keystore.properties
+        env:
+          STORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          printf 'storeFile=release.keystore\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+            "$STORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD" > "${{ github.workspace }}/keystore.properties"
+
+      - name: Build signed release APK
+        run: |
+          chmod +x gradlew
+          ./gradlew :composeApp:assembleRelease \
+            -Dorg.gradle.jvmargs="-Xmx4g -Xms1g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC -Dfile.encoding=UTF-8" \
+            -Pkotlin.daemon.jvmargs="-Xmx3g -Xms256m -XX:MaxMetaspaceSize=512m -XX:+UseParallelGC" \
+            --parallel --no-daemon --no-configuration-cache --build-cache
+
+      - name: Publish to F-Droid repo
+        run: |
+          APK_SRC=$(find composeApp/build/outputs/apk/release -type f -name "*.apk" ! -name "*unsigned*" | sort | head -n1)
+          if [ -z "$APK_SRC" ] || [ ! -f "$APK_SRC" ]; then
+            echo "Error: Signed release APK not found."
+            exit 1
+          fi
+          /usr/local/bin/fdroid-publish "$APK_SRC"
+
+      - name: Clean up signing credentials
+        if: always()
+        run: |
+          rm -f "${{ github.workspace }}/release.keystore"
+          rm -f "${{ github.workspace }}/release_sanitized.keystore"
+          rm -f "${{ github.workspace }}/keystore.properties"
