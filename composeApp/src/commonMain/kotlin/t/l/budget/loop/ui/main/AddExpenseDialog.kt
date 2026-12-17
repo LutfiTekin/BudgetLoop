@@ -1,11 +1,16 @@
 package t.l.budget.loop.ui.main
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -17,6 +22,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
@@ -28,7 +34,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.TimeZone
@@ -52,6 +60,7 @@ internal fun AddExpenseDialog(
     dailyLimitMinor: Long,
     fxProvider: ManualFxProvider,
     today: LocalDate,
+    autocompleteIndex: ExpenseAutocompleteIndex = ExpenseAutocompleteIndex(),
     onSave: suspend (NewExpenseInput) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -62,11 +71,35 @@ internal fun AddExpenseDialog(
     var fxRateText by remember { mutableStateOf("") }
     var note by remember { mutableStateOf("") }
     var categoryText by remember { mutableStateOf("") }
+    var tagFocused by remember { mutableStateOf(false) }
+    var noteFocused by remember { mutableStateOf(false) }
     var markOffLoop by remember { mutableStateOf(false) }
     var showDatePicker by remember { mutableStateOf(false) }
     var selectedDate by remember { mutableStateOf(today) }
     var saving by remember { mutableStateOf(false) }
     var pendingSave by remember { mutableStateOf<NewExpenseInput?>(null) }
+
+    val tagSuggestions = remember(autocompleteIndex, categoryText, tagFocused) {
+        if (!tagFocused && categoryText.isNotBlank()) {
+            emptyList()
+        } else {
+            autocompleteIndex.suggestTags(
+                query = categoryText,
+                limit = if (tagFocused) 8 else 5,
+            )
+        }
+    }
+    val noteSuggestions = remember(autocompleteIndex, note, categoryText, noteFocused) {
+        if (!noteFocused && note.isNotBlank()) {
+            emptyList()
+        } else {
+            autocompleteIndex.suggestNotes(
+                query = note,
+                selectedTag = categoryText.takeIf { it.isNotBlank() },
+                limit = if (noteFocused) 8 else 5,
+            )
+        }
+    }
 
     val activeCurrency = remember(selectedCurrencyText, defaultCurrency) {
         val cleaned = selectedCurrencyText.trim().uppercase()
@@ -215,7 +248,16 @@ internal fun AddExpenseDialog(
                         onValueChange = { categoryText = it },
                         label = { Text("Tag (optional)") },
                         singleLine = true,
-                        modifier = Modifier.weight(0.65f),
+                        modifier = Modifier
+                            .weight(0.65f)
+                            .onFocusChanged { tagFocused = it.isFocused },
+                    )
+                }
+
+                if (tagSuggestions.isNotEmpty()) {
+                    AutocompleteSuggestionRow(
+                        suggestions = tagSuggestions,
+                        onSelect = { selected -> categoryText = selected },
                     )
                 }
 
@@ -246,7 +288,9 @@ internal fun AddExpenseDialog(
                         onValueChange = { note = it },
                         label = { Text("Note (optional)") },
                         singleLine = true,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .onFocusChanged { noteFocused = it.isFocused },
                     )
                     IconButton(onClick = { showDatePicker = !showDatePicker }) {
                         Icon(
@@ -254,6 +298,20 @@ internal fun AddExpenseDialog(
                             contentDescription = "Select Date",
                         )
                     }
+                }
+
+                if (noteSuggestions.isNotEmpty()) {
+                    AutocompleteSuggestionRow(
+                        suggestions = noteSuggestions,
+                        onSelect = { selected ->
+                            note = selected
+                            if (categoryText.isBlank()) {
+                                autocompleteIndex.preferredTagForNote(selected)?.let { pairedTag ->
+                                    categoryText = pairedTag
+                                }
+                            }
+                        },
+                    )
                 }
 
                 Row(
@@ -285,13 +343,33 @@ internal fun AddExpenseDialog(
     )
 }
 
-private fun buildExpenseTag(rawTag: String, offLoop: Boolean): String? {
-    val trimmed = rawTag.trim()
-    return when {
-        offLoop && trimmed.isNotEmpty() -> "Off-Loop · $trimmed"
-        offLoop -> "Off-Loop"
-        trimmed.isNotEmpty() -> trimmed
-        else -> null
+@Composable
+private fun AutocompleteSuggestionRow(
+    suggestions: List<String>,
+    onSelect: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    LazyRow(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        items(items = suggestions, key = { it.lowercase() }) { suggestion ->
+            Surface(
+                onClick = { onSelect(suggestion) },
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
+            ) {
+                Text(
+                    text = suggestion,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                )
+            }
+        }
     }
 }
 

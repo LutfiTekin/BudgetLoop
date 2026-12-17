@@ -329,11 +329,15 @@ fun MainApp(
         }
 
         if (showAddExpenseDialog) {
+            val autocompleteIndex = remember(transactions) {
+                buildExpenseAutocompleteIndex(transactions)
+            }
             AddExpenseDialog(
                 defaultCurrency = currency,
                 dailyLimitMinor = remainingMinor.coerceAtLeast(0L),
                 fxProvider = fxProvider,
                 today = currentLocalDate(activeTimeZone),
+                autocompleteIndex = autocompleteIndex,
                 onSave = { input ->
                     val instant = input.date.atStartOfDayIn(activeTimeZone)
                     transactionService.addExpense(
