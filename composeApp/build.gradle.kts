@@ -1,3 +1,4 @@
+import java.util.Properties
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
@@ -59,6 +60,22 @@ kotlin {
     }
 }
 
+val appVersionCode = rootProject.extra["appVersionCode"] as Int
+val appEpochSize = rootProject.extra["appEpochSize"] as Int
+val appVersionSuffix = rootProject.extra["appVersionSuffix"] as String
+
+val epoch = appVersionCode / appEpochSize
+val cycle = (appVersionCode % appEpochSize) / 100
+val buildNum = appVersionCode % 100
+val computedVersionName = "$epoch.$cycle.$buildNum.$appVersionSuffix"
+
+val keystorePropertiesFile = rootProject.file("keystore.properties")
+val keystoreProperties = Properties().apply {
+    if (keystorePropertiesFile.exists()) {
+        keystorePropertiesFile.inputStream().use { load(it) }
+    }
+}
+
 android {
     namespace = "t.l.budget.loop"
     compileSdk = libs.versions.android.compileSdk.get().toInt()
@@ -67,16 +84,29 @@ android {
         applicationId = "t.l.budget.loop"
         minSdk = libs.versions.android.minSdk.get().toInt()
         targetSdk = libs.versions.android.targetSdk.get().toInt()
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = appVersionCode
+        versionName = computedVersionName
     }
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
+    signingConfigs {
+        if (keystorePropertiesFile.exists()) {
+            create("release") {
+                storeFile = rootProject.file(keystoreProperties.getProperty("storeFile"))
+                storePassword = keystoreProperties.getProperty("storePassword")
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+            }
+        }
+    }
     buildTypes {
         getByName("release") {
+            if (keystorePropertiesFile.exists()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             isMinifyEnabled = false
         }
     }
